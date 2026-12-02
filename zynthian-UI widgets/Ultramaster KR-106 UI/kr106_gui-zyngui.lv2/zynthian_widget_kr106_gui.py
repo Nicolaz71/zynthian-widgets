@@ -1,21 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultramaster KR-106 UI v0.5.2 - widget for the original LV2 synthesizer.
+"""Ultramaster KR-106 UI v0.6.6 - widget for the original LV2 synthesizer.
 
 LV2 UI extension for the already installed original plugin. Does not manipulate DSP.
 GPL-3.0-or-later. Uses the zynthian_widget_base integration point.
 """
 import logging
 import math
+import time
+from pathlib import Path
 import re
 import tkinter as tk
 import tkinter.font as tkfont
 
-from zyngui import zynthian_widget_base
+from zyngui import zynthian_widget_base, zynthian_gui_config
 
 MULTI_INSTANCE = True
 PLUGIN_URI = "https://kayrock.org/kr106"
-WIDGET_VERSION = "0.5.2-tomita-original-r1"
+WIDGET_VERSION = "0.6.6"
+# ZYNPRESS is fixed. Keep the v0.6.1 tested double/hold event path.
+FIXED_NAV_MODE = "ZYNPRESS"
+ZYNPRESS_TAP_MS = 360
+ZYNBOLD_REARM_GAP_S = 0.90
+ZYNBOLD_BOUNCE_S = 0.18
+NAV_CUIA_BOUNCE_S = 0.075
+TOUCH_SWITCH_DRAG_PX = 15.0
+TOUCH_SWITCH_SLOP_PX = 7.0
+
 
 # JUCE ParameterID p0..p55; indices from the original Source/PluginProcessor.h.
 # Resolve by URI/symbol first, then by unique displayed name (no DSP changes).
@@ -35,7 +46,7 @@ PARAMS = [
 ]
 assert len(PARAMS) == 56
 
-# Four pages, all 56 host parameters covered.
+# Four pages, 55 visible controls; host p55 remains untouched and hidden.
 # Section entries are (section title, control indices); section widths weighted
 # by number of controls so touch targets remain useful on a 5-inch display.
 PAGES = [
@@ -57,13 +68,15 @@ PAGES = [
         ("BENDER", [0, 1, 36, 42, 51]),
     ]),
     ("SETTINGS", [
-        ("VOICE ENGINE", [45, 46, 55, 47]),
+        ("VOICE ENGINE", [45, 46, 47]),
         ("HOST / MIDI", [48, 50, 52, 54]),
         ("PLAY", [20, 38]),
     ]),
 ]
+HIDDEN_GUI_PARAMS = frozenset({55})  # OSC MODEL is not shown; DSP/p55 unchanged.
 ALL_PAGE_PARAMS = [idx for _, sections in PAGES for _, indices in sections for idx in indices]
-assert len(ALL_PAGE_PARAMS) == len(PARAMS) and sorted(ALL_PAGE_PARAMS) == list(range(len(PARAMS)))
+assert len(ALL_PAGE_PARAMS) == len(PARAMS) - len(HIDDEN_GUI_PARAMS)
+assert sorted(ALL_PAGE_PARAMS) == sorted(set(range(len(PARAMS))) - HIDDEN_GUI_PARAMS)
 
 # A touch anywhere on a control selects its entire fixed hardware encoder group.
 # Order in every tuple maps to Zynthian E1, E2, E3, E4 respectively.
@@ -82,16 +95,16 @@ ENCODER_GROUPS = [
     (26, 27, 28),             # CHORUS: OFF, I, II (I+II independent)
     (44, 37),                 # MASTER: VOLUME, TUNE
     (22, 21, 49, 30),          # ARPEGGIATOR: ON/OFF, HOLD, SYNC, MODE
-    (31, 53, 2),              # ARPEGGIATOR: RANGE, ARP DIV, RATE
+    (31, 53, 2),              # ARPEGGIATOR: RANGE, ARP QUANTIZE, RATE
     (39, 40, 41),             # PORTAMENTO: MODE, RATE, OFFSET
     (0, 1, 36, 42),           # BENDER: DCO, VCF, BEND, LFO
     (51,),                    # MONO RETRIG (visually under BENDER)
     (20, 38),                 # PLAY: TRANS, POWER
-    (45, 46, 55, 47),         # VOICE ENGINE
+    (45, 46, 47),             # VOICE ENGINE, no p55
     (48, 50, 52, 54),         # HOST/MIDI
 ]
 GROUP_BY_PARAM = {idx: group for group in ENCODER_GROUPS for idx in group}
-# Fixed encoder groups in visual page order for LEFT/RIGHT navigation (no ALT).
+# Fixed encoder groups in visual page order for hardware navigation.
 # Reuse the exact same group tuples as touchscreen selection; no new mapping.
 PAGE_ENCODER_GROUPS = tuple(
     tuple(dict.fromkeys(
@@ -102,9 +115,8 @@ PAGE_ENCODER_GROUPS = tuple(
 )
 assert tuple(len(groups) for groups in PAGE_ENCODER_GROUPS) == (7, 5, 5, 3)
 assert sum(map(len, PAGE_ENCODER_GROUPS)) == len(ENCODER_GROUPS)
-
-assert len(GROUP_BY_PARAM) == len(PARAMS)
-assert set(GROUP_BY_PARAM) == set(range(len(PARAMS)))
+assert len(GROUP_BY_PARAM) == len(PARAMS) - len(HIDDEN_GUI_PARAMS)
+assert set(GROUP_BY_PARAM) == set(range(len(PARAMS))) - HIDDEN_GUI_PARAMS
 assert all(1 <= len(group) <= 4 for group in ENCODER_GROUPS)
 assert all(
     sum(idx in indices for _, sections in PAGES for _, indices in sections) == 1
@@ -125,8 +137,8 @@ OPTIONS = {
     9: [0, 1, 2, 3],
     29: [0, 1, 2], 30: [0, 1, 2], 31: [0, 1, 2], 32: [0, 1],
     33: [0, 1, 2], 34: [0, 1], 35: [0, 1], 39: [0, 1, 2],
-    43: [0, 1], 45: [6, 8, 10], 46: [1, 2, 4],
-    53: list(range(9)), 54: list(range(13)), 55: [0, 1],
+    43: [0, 1], 45: [6, 8, 10], 46: [2, 4],
+    53: list(range(9)), 54: list(range(13)),
 }
 SWITCH_LABELS = {
     9: ["BOOST", "FLAT", "236 Hz", "754 Hz"],
@@ -135,7 +147,7 @@ SWITCH_LABELS = {
     33: ["LFO", "MAN", "ENV"], 34: ["NORM", "INV"],
     35: ["ENV", "GATE"], 39: ["OFF", "POLY I", "POLY II"],
     43: ["J60", "J106"], 45: ["6", "8", "10"],
-    46: ["OFF", "2x", "4x"], 55: ["WAVE", "BLEP"],
+    46: ["2x", "4x"],
     53: ["4 BEATS", "2 BEATS", "1/4", "1/4T", "1/8", "1/8T", "1/16", "1/16T", "1/32"],
 }
 SHORT_LABELS = {
@@ -150,7 +162,7 @@ SHORT_LABELS = {
     39: "MODE", 40: "RATE", 41: "OFFSET", 42: "LFO", 43: "TYPE",
     44: "VOLUME", 45: "VOICES", 46: "OVERSAMP", 47: "IGNORE VEL",
     48: "ARP LIMIT", 49: "SYNC", 50: "LFO SYNC", 51: "MONO RETRIG",
-    52: "MIDI SYSEX", 53: "ARP DIV", 54: "LFO DIV", 55: "OSC MODEL",
+    52: "MIDI SYSEX", 53: "ARP QUANTIZE", 54: "LFO DIV",
 }
 
 C = {
@@ -160,7 +172,7 @@ C = {
     "fader": "#0e0e11", "rail": "#67676d", "handle": "#e2e0dc",
     "inactive": "#46464b", "green": "#91d7aa", "yellow": "#f2dd55",
     "led": "#f34c48", "white": "#d2d3d7", "footer": "#1b1b20",
-    "selected_panel": "#3b3b41", "divider": "#bdbdc3"
+    "selected_panel": "#55555b", "divider": "#bdbdc3"
 }
 
 
@@ -271,6 +283,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         self.hitboxes = []
         self.visible_indices = []
         self.pointer_slider = None
+        self.pointer_switch = None  # {idx, start_x, start_y, start_pos, moved}
         self.dynamic_items = {}
         self.cache = None
         self.control_specs = {}
@@ -285,6 +298,11 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         # return button is placed over Zynthian's own controls.
         self.native_mode = False
         self._native_pending = False
+        self.nav_mode = FIXED_NAV_MODE
+        self._nav_pending_short = None  # (direction, token, monotonic_time, page, group, selection, moved_group)
+        self._bold_last_seen = {}  # physical arrow direction -> last bold event timestamp
+        self._nav_last_short_cuia = {}  # arrow direction -> last raw CUIA time
+        self._physical_press_snapshots = {}  # switch id -> (direction, P_mapped, page, selection)
         # Leaving the *whole control view* (not changing a controller page)
         # resets native mode. Re-entering the view shows our custom panel.
         self._unmap_binding = parent.main_frame.bind(
@@ -308,10 +326,13 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         same_processor = processor is self.processor
         super().set_processor(processor)
         if not same_processor:
+            self._cancel_nav_short()
+            self._bold_last_seen.clear()
+            self._physical_press_snapshots.clear()
             self.native_mode = False
             self._native_pending = False
         self.controls = resolve_controls(processor)
-        self.missing = [i for i in range(len(PARAMS)) if i not in self.controls]
+        self.missing = [i for i in ALL_PAGE_PARAMS if i not in self.controls]
         if self.missing:
             logging.warning("KR-106 ORIGINAL widget: %d unmatched original parameters: %s",
                             len(self.missing), self.missing)
@@ -346,6 +367,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             return
         self.overlay.place_forget()
         self.pointer_slider = None
+        self.pointer_switch = None
         self._cancel_pending_jobs()
         super().hide()
 
@@ -372,7 +394,45 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             self._pending_jobs[token] = after_id
         return after_id
 
+    def _queue_after(self, delay_ms, callback, *args):
+        """Schedule a delayed Tk callback, owned and cancelled by this widget."""
+        if self._destroyed:
+            return None
+        token = object()
+        self._pending_jobs[token] = None
+
+        def run():
+            self._pending_jobs.pop(token, None)
+            if not self._destroyed:
+                callback(*args)
+
+        try:
+            after_id = self.after(delay_ms, run)
+        except Exception:
+            self._pending_jobs.pop(token, None)
+            raise
+        if token in self._pending_jobs:
+            self._pending_jobs[token] = after_id
+        return token
+
+    def _cancel_nav_short(self):
+        pending = self._nav_pending_short
+        self._nav_pending_short = None
+        if pending is None:
+            return
+        token = pending[1]
+        after_id = self._pending_jobs.pop(token, None)
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except tk.TclError:
+                pass
+
     def _cancel_pending_jobs(self):
+        self._nav_pending_short = None
+        self._bold_last_seen.clear()
+        self._nav_last_short_cuia.clear()
+        self._physical_press_snapshots.clear()
         for after_id in list(self._pending_jobs.values()):
             if after_id is not None:
                 try:
@@ -389,6 +449,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         self._destroyed = True
         self._cancel_pending_jobs()
         self.pointer_slider = None
+        self.pointer_switch = None
         if self._unmap_binding:
             try:
                 self.zyngui_control.main_frame.unbind("<Unmap>", self._unmap_binding)
@@ -412,6 +473,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         if getattr(ctrl_ui, 'mode', 'control') != 'control':
             logging.warning('KR-106: cannot enter native controls outside control mode')
             return
+        self._cancel_nav_short()
         self.native_mode = True
         self._show_native_controls()
 
@@ -479,7 +541,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             return
         if not (self.shown and self.zyngui_control.shown):
             return
-        if self.pointer_slider is None:
+        if self.pointer_slider is None and self.pointer_switch is None:
             self._refresh_changed_controls()
 
     def zynpot_cb(self, i, dval):
@@ -508,9 +570,138 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             logging.exception("KR-106 GUI encoder change failed: %s", idx)
         return True
 
-    # Tomita routes hardware arrow CUIAs through
-    # zynthian_gui_control.callable_ui_action -> current_widget.cuia_arrow_*.
-    # These handlers intentionally do not alter the native Zynthian core files.
+    # The v0.5.10 double-tap CUIA path is left intact. Most importantly,
+    # never consume physical P (push): some hardware profiles dispatch their
+    # ARROW CUIA on P. Swallowing P caused the v0.5.9 regression.
+    @staticmethod
+    def _arrow_from_ui_action(action):
+        if not isinstance(action, str):
+            return None
+        words = action.strip().upper().split()
+        if not words:
+            return None
+        if words[0] == "CUIA" and len(words) > 1:
+            words = words[1:]
+        return {"ARROW_UP": "up", "ARROW_DOWN": "down"}.get(
+            words[0].removeprefix("CUIA_"))
+
+    @classmethod
+    def _physical_arrow_info(cls, swi):
+        """Get (direction, P_arrow, S_arrow) for a custom physical switch.
+
+        A configured P/S/B mapping may identify the button, but conflicting
+        arrow directions never get intercepted. Do not hijack standard keys.
+        """
+        try:
+            index = int(swi) - 4
+            cfg = zynthian_gui_config.custom_switch_ui_actions
+            if index < 0 or index >= len(cfg):
+                return None
+            mapping = cfg[index]
+            if not isinstance(mapping, dict):
+                return None
+            p = cls._arrow_from_ui_action(mapping.get("P"))
+            short = cls._arrow_from_ui_action(mapping.get("S"))
+            bold = cls._arrow_from_ui_action(mapping.get("B"))
+            directions = set((p, short, bold)) - {None}
+            if len(directions) != 1:
+                return None
+            return (directions.pop(), bool(p), bool(short))
+        except (ValueError, TypeError, IndexError, AttributeError):
+            return None
+
+    def _nav_trace(self, what, detail=""):
+        """Bounded text trace for hardware tests; no audio or parameter data."""
+        if self.nav_mode != FIXED_NAV_MODE:
+            return
+        try:
+            path = Path("/tmp/kr106-nav-v0510.log")
+            if path.exists() and path.stat().st_size > 128 * 1024:
+                path.write_text("", encoding="utf-8")
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(f"{time.monotonic():.3f} mode={self.nav_mode} "
+                             f"{what} {detail} page={self.page} "
+                             f"group={self.active_group[:1]}\n")
+        except OSError:
+            pass
+
+    def _finish_physical_hold(self, direction, press, snapshot, press_mode):
+        """Undo the first P arrow (if any), then run only the held action.
+
+        If a hardware profile maps ARROW_UP/DOWN to key-down P, a hold already
+        made a *provisional* group step or double-tap. Restoring the snapshot
+        avoids an accidental group/page move when that press is classified B/L.
+        """
+        if not self._custom_nav_visible() or self.nav_mode != press_mode:
+            return
+        if snapshot is not None and snapshot[1]:
+            _, _, saved_page, saved_selection = snapshot
+            if self.page != saved_page:
+                self._set_page(saved_page)
+            if saved_selection in GROUP_BY_PARAM:
+                self._select(saved_selection)
+        self._cancel_nav_short()
+        if press == "B":
+            # A physical hold advances exactly one page, even if its P edge
+            # provisionally selected another group. The raw B CUIA is blocked.
+            self._apply_hardware_arrow(direction, "page")
+
+    def switch(self, swi, t="S"):
+        """Handle terminal physical events without breaking P-based CUIAs.
+
+        P: record pre-navigation state and *always* let the host dispatch it.
+        S: if P sent an arrow, avoid a duplicate; otherwise one short step.
+        B: preserve the original physical-event handling of v0.5.10.
+        L: P movement is rolled back on B/L, as in v0.5.10.
+        """
+        if not self._custom_nav_visible():
+            return False
+        info = self._physical_arrow_info(swi)
+        if info is None:
+            return False
+        direction, p_mapped, s_mapped = info
+        press = str(t).strip().upper()
+        swi = int(swi)
+        if press == "P":
+            self._physical_press_snapshots[swi] = (
+                direction, p_mapped, self.page, self.selection)
+            # A new, distinct physical press cannot be a repeat of an old B.
+            self._bold_last_seen.pop(direction, None)
+            self._nav_trace("switch", f"i={swi} t=P p_arrow={p_mapped} PASS")
+            return False  # CRITICAL: preserve v0.5.8 CUIA on P.
+        if press == "S":
+            snapshot = self._physical_press_snapshots.pop(swi, None)
+            if snapshot is not None and snapshot[1]:
+                self._nav_trace("switch", f"i={swi} t=S P_already_sent PASSIVE")
+                return True  # P CUIA already caused the short group step.
+            if not s_mapped:
+                self._nav_trace("switch", f"i={swi} t=S NO_S_MAPPING PASS")
+                return False
+            self._bold_last_seen.pop(direction, None)
+            self._nav_trace("switch", f"i={swi} t=S HANDLE")
+            try:
+                self._queue_idle(self._zynpress_arrow_on_tk, direction)
+            except Exception:
+                logging.exception("KR-106 UI: physical short failed: %s", swi)
+                return False
+            return True
+        if press in ("B", "L"):
+            snapshot = self._physical_press_snapshots.pop(swi, None)
+            self._bold_last_seen[direction] = time.monotonic()
+            self._nav_trace("switch", f"i={swi} t={press} undo_P={bool(snapshot and snapshot[1])} HANDLE")
+            try:
+                self._queue_idle(self._finish_physical_hold, direction, press, snapshot, self.nav_mode)
+            except Exception:
+                logging.exception("KR-106 UI: physical hold failed: %s", swi)
+                return False
+            return True  # Block the host's B/L ARROW CUIA in both modes.
+        if press in ("R", "U", "RELEASE", "UP"):
+            self._physical_press_snapshots.pop(swi, None)
+            return False
+        return False
+
+    # Tomita routes hardware arrow CUIAs through the widget where supported.
+    # This code never modifies the Zynthian core or KR-106 LV2 plugin.
     def _custom_nav_visible(self):
         ctrl = self.zyngui_control
         return (not self._destroyed and self.shown and getattr(ctrl, "shown", False)
@@ -518,34 +709,104 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
                 and getattr(ctrl, "mode", None) == "control"
                 and getattr(ctrl, "current_widget", None) is self)
 
-    def _handle_hardware_arrow(self, direction):
-        if not self._custom_nav_visible():
-            # Native Z controls (Z / MIDI Learn) retain the normal arrows.
-            return False
-        # The four physical arrows always navigate inside our own widget.
-        # No ALT modifier is needed. While the native Zynthian control screen
-        # is visible, the guard above returns False so Zynthian retains its
-        # normal arrow handling and MIDI Learn workflow.
-        # CUIA callbacks may run in Zynthian's CUIA thread: never touch
-        # Tk/Canvas there. Queue geometry/selection work on the Tk loop.
-        try:
-            self._queue_idle(self._apply_hardware_arrow, direction)
-        except Exception:
-            logging.exception("KR-106 GUI: failed to queue hardware arrow %s", direction)
-        return True
+    @staticmethod
+    def _press_kind(params):
+        """Recognize bold/long press hints when provided by the host.
 
-    def _apply_hardware_arrow(self, direction):
-        # A queued action must not operate on a hidden / switched processor.
+        The standard CUIA callback may not supply press duration. Do not
+        mistakenly interpret numeric OSC deltas as hold times.
+        """
+        if isinstance(params, dict):
+            signal = (params.get("press") or params.get("press_type") or
+                      params.get("type") or params.get("action"))
+        elif isinstance(params, (tuple, list)):
+            signal = next((v for v in params if isinstance(v, str)), None)
+        else:
+            signal = params
+        return ("bold" if isinstance(signal, str) and
+                signal.strip().lower() in ("b", "bold", "long", "hold", "held")
+                else "short")
+
+    def _finish_zynpress_short(self, direction, timestamp):
+        """Expire the double-tap window; the single group move already happened."""
+        pending = self._nav_pending_short
+        if pending is not None and pending[0] == direction and pending[2] == timestamp:
+            self._nav_pending_short = None
+
+    def _zynpress_arrow_on_tk(self, direction):
+        """Immediate single move; matching second tap rolls it back and changes page.
+
+        No 360-ms delay for a single short press. Undo the first group's
+        selection ONLY if it is still the same page and group we changed.
+        Other-direction taps are independent, immediately moving their group.
+        """
+        if not self._custom_nav_visible():
+            self._cancel_nav_short()
+            return
+        now = time.monotonic()
+        pending = self._nav_pending_short
+        if pending is not None:
+            old_direction, _, when, old_page, old_group, old_selection, moved_group = pending
+            matched = (old_direction == direction and
+                       (now - when) * 1000 <= ZYNPRESS_TAP_MS and
+                       self.page == old_page and self.active_group == moved_group)
+            self._cancel_nav_short()
+            if matched:
+                # The first tap was already visible. Restore the original
+                # group/selection before navigating to the adjacent page.
+                # This does not send any parameter change to the synthesizer.
+                self.selection = old_selection
+                self.active_group = old_group
+                self._apply_hardware_arrow(direction, "page")
+                return
+        old_page, old_group, old_selection = self.page, self.active_group, self.selection
+        self._apply_hardware_arrow(direction, "group")
+        moved_group = self.active_group
+        token = self._queue_after(ZYNPRESS_TAP_MS,
+                                  self._finish_zynpress_short, direction, now)
+        self._nav_pending_short = (direction, token, now, old_page,
+                                   old_group, old_selection, moved_group)
+
+    def _handle_hardware_arrow(self, direction, params=None, press=None):
+        if not self._custom_nav_visible():
+            # Native Zynthian control pages and MIDI Learn stay untouched.
+            return False
+        kind = press or self._press_kind(params)
+        self._nav_trace("CUIA", f"arrow={direction} kind={kind} params={params!r}")
+
+        if direction in ("up", "down"):
+            # In EVERY navigation mode, one short press changes a GROUP within
+            # the current page; only a second *distinct* short tap or a real
+            # B press changes the page. A duplicate key-edge CUIA is ignored.
+            now = time.monotonic()
+            if kind == "bold":
+                previous = self._bold_last_seen.get(direction, -1e9)
+                self._bold_last_seen[direction] = now
+                if now - previous >= ZYNBOLD_REARM_GAP_S:
+                    self._queue_idle(self._cancel_nav_short)
+                    self._queue_idle(self._apply_hardware_arrow, direction, "page")
+                return True
+            if now - self._bold_last_seen.get(direction, -1e9) < ZYNBOLD_BOUNCE_S:
+                return True
+            previous = self._nav_last_short_cuia.get(direction, -1e9)
+            if now - previous < NAV_CUIA_BOUNCE_S:
+                return True
+            self._nav_last_short_cuia[direction] = now
+            self._queue_idle(self._zynpress_arrow_on_tk, direction)
+            return True
+
+        # In fixed ZYNPRESS, Left/Right belong to Zynthian chain navigation.
+        return False
+
+    def _apply_hardware_arrow(self, direction, action=None):
         if not self._custom_nav_visible():
             return
-        if direction in ("up", "down"):
-            # DOWN -> next page; UP -> previous page.
-            # Circular over four pages.
-            step = -1 if direction == "up" else 1
+        if action is None:
+            action = "page" if direction in ("up", "down") else "group"
+        if action == "page":
+            step = -1 if direction in ("up", "left") else 1
             self._set_page((self.page + step) % len(PAGES))
-        elif direction in ("left", "right"):
-            # LEFT/RIGHT -> previous/next encoder group in the CURRENT page.
-            # No DSP parameter is modified by navigation.
+        elif action == "group":
             groups = PAGE_ENCODER_GROUPS[self.page]
             if not groups:
                 return
@@ -553,22 +814,29 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
                 position = groups.index(self.active_group)
             except ValueError:
                 position = 0
-            step = -1 if direction == "left" else 1
-            self._select(groups[(position + step) % len(groups)][0])
+            step = -1 if direction in ("left", "up") else 1
+            self._select_group(groups[(position + step) % len(groups)])
 
     def cuia_arrow_left(self, params=None):
-        return self._handle_hardware_arrow("left")
+        return self._handle_hardware_arrow("left", params)
 
     def cuia_arrow_right(self, params=None):
-        return self._handle_hardware_arrow("right")
+        return self._handle_hardware_arrow("right", params)
 
     def cuia_arrow_up(self, params=None):
-        return self._handle_hardware_arrow("up")
+        return self._handle_hardware_arrow("up", params)
 
     def cuia_arrow_down(self, params=None):
-        return self._handle_hardware_arrow("down")
+        return self._handle_hardware_arrow("down", params)
 
-    # CUIA aliases map to physical left/right on supported hardware profiles.
+    # Optional host-specific bold events. These do not register hardware
+    # mappings; they are used only if Tomita dispatches these named actions.
+    def cuia_arrow_up_bold(self, params=None):
+        return self._handle_hardware_arrow("up", params, press="bold")
+
+    def cuia_arrow_down_bold(self, params=None):
+        return self._handle_hardware_arrow("down", params, press="bold")
+
     cuia_arrow_prev = cuia_arrow_left
     cuia_arrow_next = cuia_arrow_right
 
@@ -620,6 +888,9 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         if group != self.active_group:
             self.active_group = group
             self._paint_group_selection()  # Only recolor pre-existing rectangles.
+
+    def _select_group(self, group):
+        self._select(group[0])
 
     def _step_choice(self, idx, direction):
         zctrl = self.controls.get(idx)
@@ -688,6 +959,12 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             choices = OPTIONS[idx]
             nearest = min(range(2), key=lambda j: abs(choices[j] - cur))
             z.set_value(choices[1 - nearest])
+        elif idx in OPTIONS and len(OPTIONS[idx]) > 2:
+            # Touch taps wrap around; unlike encoder nudges they never get
+            # stuck at the final position of a 3/4/9/13-way selector.
+            values = OPTIONS[idx]
+            nearest = min(range(len(values)), key=lambda j: abs(values[j] - cur))
+            z.set_value(values[(nearest + direction) % len(values)])
         else:
             self._step_choice(idx, direction)
         self._select(idx)
@@ -720,20 +997,32 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
     def _on_press(self, event):
         sx = max(1, self.overlay.winfo_width()) / 800.0
         sy = max(1, self.overlay.winfo_height()) / 420.0
-        hit = self._hit(event.x / sx, event.y / sy)
+        x, y = event.x / sx, event.y / sy
+        hit = self._hit(x, y)
         self.pointer_slider = None
+        self.pointer_switch = None
         if not hit:
             return
         kind, val, extra = hit
+        # Touch selection takes priority over a pending physical double tap.
+        self._cancel_nav_short()
         if kind in ("slider", "switch"):
-            # First tap only arms the selected hardware encoder GROUP.
-            # No value changes even if a finger drags without lifting.
+            # As before: first touch only selects the complete encoder group.
             if GROUP_BY_PARAM[val] != self.active_group:
                 self._select(val)
                 return
             if kind == "slider":
                 self.pointer_slider = (val, extra)
-                self._slider_to_value(val, event.y / sy, extra[0], extra[1])
+                self._slider_to_value(val, y, extra[0], extra[1])
+            elif val in OPTIONS and len(OPTIONS[val]) > 2:
+                values = OPTIONS[val]
+                current = self._value(val)
+                initial = min(range(len(values)), key=lambda n:
+                              abs(values[n] - (current if current is not None else values[0])))
+                # Decide between cyclic tap and drag on release / motion;
+                # do not change value on the initial finger-down.
+                self.pointer_switch = {"idx": val, "x": x, "y": y,
+                                       "initial": initial, "moved": False}
             else:
                 self._switch(val)
         elif kind == "page":
@@ -744,14 +1033,43 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             except Exception:
                 logging.exception("KR-106 GUI failed to open active ZYN controls")
 
-    def _on_drag(self, event):
-        if not self.pointer_slider:
+    def _drag_multi_switch(self, pointer, x, y):
+        idx = pointer["idx"]
+        item = self.dynamic_items.get(idx, {})
+        axis = "x" if item.get("kind") == "horizontal" else "y"
+        delta = (x - pointer["x"]) if axis == "x" else (pointer["y"] - y)
+        if item.get("reverse_visual"):
+            delta = -delta
+        if abs(delta) >= TOUCH_SWITCH_SLOP_PX:
+            pointer["moved"] = True
+        if not pointer["moved"]:
             return
+        steps = int(abs(delta) / TOUCH_SWITCH_DRAG_PX)
+        if delta < 0:
+            steps = -steps
+        values = OPTIONS[idx]
+        dest = int(clamp(pointer["initial"] + steps, 0, len(values) - 1))
+        ctrl = self.controls.get(idx)
+        if ctrl is None:
+            return
+        current = self._value(idx)
+        if current is None or abs(current - values[dest]) > 1e-8:
+            ctrl.set_value(values[dest])
+            self._refresh_changed_controls()
+
+    def _on_drag(self, event):
         sy = max(1, self.overlay.winfo_height()) / 420.0
-        idx, bounds = self.pointer_slider
-        self._slider_to_value(idx, event.y / sy, bounds[0], bounds[1])
+        sx = max(1, self.overlay.winfo_width()) / 800.0
+        if self.pointer_slider:
+            idx, bounds = self.pointer_slider
+            self._slider_to_value(idx, event.y / sy, bounds[0], bounds[1])
+        elif self.pointer_switch:
+            self._drag_multi_switch(self.pointer_switch, event.x / sx, event.y / sy)
 
     def _on_release(self, _event):
+        if self.pointer_switch and not self.pointer_switch["moved"]:
+            self._switch(self.pointer_switch["idx"])
+        self.pointer_switch = None
         self.pointer_slider = None
 
     def _text(self, x, y, content, color="text", size=11, weight="normal", anchor="center"):
@@ -779,7 +1097,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         """Draw text AFTER geometry scaling so font widths are pixel-accurate.
 
         ULTRAMASTER and KR-106 shrink independently only when their allotted
-        space would cause an overlap. Keep 'GUI 0.5.2' at 9 pt, right-aligned
+        space would cause an overlap. Keep the GUI release at 9 pt, right-aligned
         immediately to the left of the existing Z button.
         """
         sx, sy = width / 800.0, height / 420.0
@@ -789,7 +1107,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         # Physical pixel padding is intentional: it works at any x scale.
         z_button_left = 433 * sx
         gui_right = z_button_left - 7
-        gui_label = "GUI 0.5.2"
+        gui_label = f"GUI {WIDGET_VERSION}"
         gui_font = ("DejaVu Sans", 9, "normal")
         gui_metrics = tkfont.Font(root=self.overlay, family="DejaVu Sans",
                                   size=9, weight="normal")
@@ -969,9 +1287,9 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         nearest = min(range(len(values)), key=lambda j:
                       abs(values[j]-(v if v is not None else values[0])))
         if idx == 53:
-            # ARP DIV: nine positions in a tall selector with *all* labels
-            # visible. The short v0.4.6 selector overlapped its text.
-            self._text(x+w/2, y+10, label, "text", 8, "bold")
+            # ARP QUANTIZE: left-aligned label ABOVE the vertical selector.
+            # All nine value labels remain visible beside its lever.
+            self._text(x+8, y+10, label, "text", 8, "bold", "w")
             cx=x+22
             y0, y1 = y+30, y+h-15
             self._rect(cx-4,y0-3,cx+4,y1+3,"#09090b","#59595e")
@@ -1252,10 +1570,10 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             self._add_switch(idx,x+14,start+j*(h+gap),w-28,h)
 
     def _draw_arpeggiator(self,x,w):
-        """Grouped as requested: ON/OFF, HOLD, SYNC, MODE then RANGE, ARP DIV, RATE.
+        """ON/OFF, HOLD, SYNC, MODE then RANGE, ARP QUANTIZE and RATE.
 
-        Left block carries the four-mode controls. Right block groups the three
-        rate/range-related controls, with ARP DIV kept long for readability.
+        Left block carries the four mode controls. Right block groups the three
+        rate/range-related controls, with ARP QUANTIZE kept long for readability.
         """
         left_w=105
         left_x=x+7
@@ -1267,7 +1585,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         for idx, top in ((22,104),(21,162),(49,220)):
             self._add_switch(idx,left_x,top,left_w,50)
         self._add_switch(30,left_x,278,left_w,118)
-        # RIGHT GROUP: RANGE, ARP DIV, RATE.
+        # RIGHT GROUP: RANGE, ARP QUANTIZE, RATE.
         self._add_switch(31,mid_x,109,mid_w,74)
         self._add_switch(53,mid_x,188,mid_w,214)
         self._add_slider(2,rate_x,rate_w,119,354,387,
@@ -1282,13 +1600,13 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         self._add_switch(54,x+6,260,w-12,138)
 
     def _draw_voice_engine(self,x,w):
-        # Three slightly shorter selectors plus IGNORE VEL as a yellow button.
+        # Two full-width selectors; OSC MODEL (p55) is deliberately hidden.
         margin=8
         gap=8
-        cw=(w-2*margin-2*gap)/3
+        cw=(w-2*margin-gap)/2
         top_y=118
         top_h=120
-        for j,idx in enumerate((45,46,55)):
+        for j,idx in enumerate((45,46)):
             self._add_switch(idx,x+margin+j*(cw+gap),top_y,cw,top_h)
         self._add_switch(47,x+margin,272,w-2*margin,92)
 
@@ -1297,17 +1615,6 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         for j,idx in enumerate((0,1,36,42)):
             self._add_slider(idx,x+5+j*fw,fw,127,278,302,highlight_bottom=322)
         self._add_switch(51,x+18,332,w-36,64)
-
-    def _draw_set_play_stack(self,x,w):
-        """PLAY occupies the last column of page 4 SET in v0.4.6."""
-        self._rect(x,58,x+w,420,'panel')
-        inset=4
-        self._rect(x+inset,58,x+w-inset,89,'white')
-        self._text(x+w/2,74,'PLAY','#111114',10,'bold')
-        bw=(w-19)/2
-        self._add_switch(20,x+6,150,bw,120)
-        self._add_switch(38,x+13+bw,150,bw,120)
-        self._rect(x+inset,415,x+w-inset,419,'white')
 
     def _draw_section(self,label,indices,x,width):
         x0,x1=x,x+width
@@ -1403,11 +1710,9 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         sections=PAGES[self.page][1]
         boundaries=[]
         if self.page==3:
-            # 4 SET: VOICE ENGINE | HOST/MIDI | PLAY.
-            # Keep PLAY in a dedicated right column for comfortable touch use.
-            for (label,indices),x,width in zip(sections[:2],(0,305),(305,305)):
+            # 4 SET: VOICE ENGINE | HOST/MIDI | PLAY, full-height columns.
+            for (label,indices),x,width in zip(sections,(0,305,610),(305,305,190)):
                 self._draw_section(label,indices,x,width)
-            self._draw_set_play_stack(610,190)
             boundaries=[305,610]
         else:
             if self.page==0:

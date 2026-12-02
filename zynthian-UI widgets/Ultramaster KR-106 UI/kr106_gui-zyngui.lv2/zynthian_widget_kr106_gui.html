@@ -1,24 +1,14 @@
-<h1>Ultramaster KR-106 - widget Tomita</h1>
-<p>GUI 0.5.2 per <strong>Ultramaster KR-106 originale</strong>,
-URI <code>https://kayrock.org/kr106</code>. Non serve alcuna copia del motore.</p>
-<h2>Touch e hardware</h2>
-<p>Il primo tocco su un gruppo non selezionato lo evidenzia soltanto.
-Dal tocco successivo e possibile modificare i valori. I quattro encoder
-agiscono sul gruppo evidenziato.</p>
-<ul>
-<li><b>Sinistra/destra:</b> gruppo di encoder precedente/successivo.</li>
-<li><b>Su/giu:</b> pagina precedente/successiva.</li>
-<li>Le frecce funzionano direttamente, senza premere ALT.</li>
-<li><b>Z:</b> controlli nativi di Zynthian e MIDI Learn.</li>
-</ul>
-<h2>Pagine</h2>
-<ul>
-<li><b>1 SYNTH:</b> LFO, DCO, HPF, VCF.</li>
-<li><b>2 ENV:</b> VCA, envelope, chorus, master.</li>
-<li><b>3 PLAY:</b> arpeggiatore, portamento, bender.</li>
-<li><b>4 SET:</b> voice engine, host/MIDI, play.</li>
-</ul>
-<p>Il widget controlla i parametri dell'istanza del KR-106 originale.
-Non cambia file LV2, preset, DSP, chorus noise o codice di Zynthian.
-I parametri non disponibili nella versione del plugin restano inattivi.
-</p>
+<h1>Ultramaster KR-106 UI 0.6.6</h1>
+<p>Widget grafico LV2 per l'originale KR-106 gia installato. Nessuna modifica
+al DSP, ai preset, agli snapshot e alle pagine native di Zynthian.</p>
+<h2>Navigazione ZYNPRESS (fissa)</h2>
+<ul><li>Su/Giu, un tap: gruppo precedente/successivo nella stessa pagina, ciclicamente.</li>
+<li>Su/Giu, doppio tap o Bold press: pagina precedente/successiva.</li>
+<li>Sinistra/Destra: navigazione Zynthian normale.</li></ul>
+<p>In SET restano solo VOICE ENGINE, HOST/MIDI e PLAY. NAV MODE non appare.</p>
+<h2>VOICE ENGINE</h2>
+<p>VOICES (6/8/10), <strong>OVERSAMP (2x/4x)</strong> e IGNORE VEL.
+OFF non e disponibile per OVERSAMP. OSC MODEL non appare nella GUI.
+Il motore originale non viene modificato.</p>
+<p>Switch multiposizione: tap ciclico e trascinamento a scatti.</p>
+<p>Arpeggiatore originale, senza modalita RND sperimentale; ARP QUANTIZE invariato.</p>
