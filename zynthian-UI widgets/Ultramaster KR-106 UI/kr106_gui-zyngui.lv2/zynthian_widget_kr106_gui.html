@@ -1,14 +1,20 @@
-<h1>Ultramaster KR-106 UI 0.6.6</h1>
-<p>Widget grafico LV2 per l'originale KR-106 gia installato. Nessuna modifica
-al DSP, ai preset, agli snapshot e alle pagine native di Zynthian.</p>
-<h2>Navigazione ZYNPRESS (fissa)</h2>
-<ul><li>Su/Giu, un tap: gruppo precedente/successivo nella stessa pagina, ciclicamente.</li>
-<li>Su/Giu, doppio tap o Bold press: pagina precedente/successiva.</li>
-<li>Sinistra/Destra: navigazione Zynthian normale.</li></ul>
-<p>In SET restano solo VOICE ENGINE, HOST/MIDI e PLAY. NAV MODE non appare.</p>
+<h1>Ultramaster KR-106 UI v0.6.9.1 TEST</h1>
+<p>Widget grafico LV2 per il KR-106 originale gia' installato su Zynthian Tomita. Non modifica DSP, preset, snapshot o pagine standard.</p>
+<h2>Navigazione</h2>
+<ul><li>ZYNPRESS fisso: Su/Giu' tap singolo = gruppi della pagina; doppio tap o Bold = cambio pagina.</li>
+<li>Sinistra/Destra: navigazione Zynthian nativa.</li>
+<li>Premere Z per tornare alla vista standard Zynthian.</li></ul>
+<h2>MIDI Learn / Unlearn</h2>
+<ul><li>Il pulsante LEARN esegue il ciclo LEARN &rarr; LEARN CHAIN &rarr; LEARN GLOBAL &rarr; LEARN (annulla).</li>
+<li>In CHAIN o GLOBAL, toccare un parametro o ruotare l'encoder assegnato per selezionarlo senza modificare il suo valore.</li>
+<li>Accanto al parametro in attesa appare <strong style="color:green">LEARN?</strong>. Muovere il controller MIDI CC esterno per acquisire la mappatura. Il pulsante torna a LEARN.</li>
+<li>UNLEARN &rarr; SELECT CC &rarr; UNLEARN ALL &rarr; UNLEARN (annulla). In SELECT CC toccare o selezionare con encoder il parametro da scollegare.</li>
+<li>UNLEARN ALL richiede conferma grafica CANCEL / CONFIRM. Elimina solo le associazioni dei parametri del KR-106 corrente, mai quelle di altri plugin.</li>
+<li>Le associazioni gia' apprese sono visualizzate in <strong style="color:green">CC NN</strong> accanto al controllo; CC NN+ indica piu' associazioni per lo stesso parametro.</li>
+<li>La lettura dei binding MIDI viene differita fino a quando la GUI e' visibile, per evitare regressioni all'avvio.</li></ul>
+<h2>PORTAMENTO</h2>
+<p>E1 = RATE, E2 = OFFSET, E3 = MODE.</p>
 <h2>VOICE ENGINE</h2>
-<p>VOICES (6/8/10), <strong>OVERSAMP (2x/4x)</strong> e IGNORE VEL.
-OFF non e disponibile per OVERSAMP. OSC MODEL non appare nella GUI.
-Il motore originale non viene modificato.</p>
-<p>Switch multiposizione: tap ciclico e trascinamento a scatti.</p>
-<p>Arpeggiatore originale, senza modalita RND sperimentale; ARP QUANTIZE invariato.</p>
+<p>OVERSAMP: solo 2x e 4x. OSC MODEL e NAV MODE non sono visualizzati. Il DSP rimane originale.</p>
+<p>Switch multiposizione: tap ciclico e trascinamento. ARP QUANTIZE e arpeggiatore originale senza RND sperimentale.</p>
+<p>La scritta GUI 0.6.9 compare in basso nel gruppo PLAY della pagina SET.</p>

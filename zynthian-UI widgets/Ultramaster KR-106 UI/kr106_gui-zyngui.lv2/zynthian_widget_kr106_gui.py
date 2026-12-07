@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Ultramaster KR-106 UI v0.6.6 - widget for the original LV2 synthesizer.
+"""Ultramaster KR-106 UI v0.6.9.1 - widget for the original LV2 synthesizer.
 
 LV2 UI extension for the already installed original plugin. Does not manipulate DSP.
 GPL-3.0-or-later. Uses the zynthian_widget_base integration point.
@@ -17,7 +17,7 @@ from zyngui import zynthian_widget_base, zynthian_gui_config
 
 MULTI_INSTANCE = True
 PLUGIN_URI = "https://kayrock.org/kr106"
-WIDGET_VERSION = "0.6.6"
+WIDGET_VERSION = "0.6.9.1"
 # ZYNPRESS is fixed. Keep the v0.6.1 tested double/hold event path.
 FIXED_NAV_MODE = "ZYNPRESS"
 ZYNPRESS_TAP_MS = 360
@@ -64,7 +64,7 @@ PAGES = [
     ]),
     ("PERFORMANCE", [
         ("ARPEGGIATOR", [22, 21, 49, 30, 31, 53, 2]),
-        ("PORTAMENTO", [39, 40, 41]),
+        ("PORTAMENTO", [40, 41, 39]),
         ("BENDER", [0, 1, 36, 42, 51]),
     ]),
     ("SETTINGS", [
@@ -96,7 +96,7 @@ ENCODER_GROUPS = [
     (44, 37),                 # MASTER: VOLUME, TUNE
     (22, 21, 49, 30),          # ARPEGGIATOR: ON/OFF, HOLD, SYNC, MODE
     (31, 53, 2),              # ARPEGGIATOR: RANGE, ARP QUANTIZE, RATE
-    (39, 40, 41),             # PORTAMENTO: MODE, RATE, OFFSET
+    (40, 41, 39),             # PORTAMENTO: RATE E1, OFFSET E2, MODE E3
     (0, 1, 36, 42),           # BENDER: DCO, VCF, BEND, LFO
     (51,),                    # MONO RETRIG (visually under BENDER)
     (20, 38),                 # PLAY: TRANS, POWER
@@ -278,6 +278,23 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         self.page = 0
         self.selection = 0
         self.active_group = ENCODER_GROUPS[0]
+        # Learn/unlearn state machine matches the working universal Calf widget.
+        # 0=off, 1=CHAIN, 2=GLOBAL. A target remains active until Zynthian
+        # completes the CC binding or the user explicitly cancels it.
+        self.learn_mode = 0
+        self.learn_target = None
+        # 0=idle, 1=SELECT CC, 2=UNLEARN ALL (requires confirmation).
+        self.remove_mode = 0
+        self._midi_bind_cache = {}  # Stable green CC labels; never queried in _draw().
+        self._midi_scan_generation = 0
+        self._midi_scan_running = False
+        self._midi_next_scan_at = 0.0
+        # DO NOT start CC lookups on show/draw/initial refresh. On Tomita
+        # those can destabilise widget loading. Arm only after user input.
+        self._midi_scan_allowed = False
+        self._midi_button_items = {}
+        self._midi_badge_items = {}
+        self._midi_badge_cache = {}
         self.controls = {}
         self.missing = []
         self.hitboxes = []
@@ -326,6 +343,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         same_processor = processor is self.processor
         super().set_processor(processor)
         if not same_processor:
+            self._cancel_learn()
             self._cancel_nav_short()
             self._bold_last_seen.clear()
             self._physical_press_snapshots.clear()
@@ -342,6 +360,12 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             self.active_group = ENCODER_GROUPS[0]
         self.cache = None
         self.value_cache = {}
+        if not same_processor:
+            self._midi_bind_cache.clear()
+            self._midi_scan_generation += 1
+            self._midi_scan_running = False
+            self._midi_next_scan_at = 0.0
+            self._midi_scan_allowed = False
         self._draw()
 
     def show(self):
@@ -361,6 +385,8 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         # Canvas.lift() means raise an item, not the canvas window.
         self.overlay.tk.call("raise", self.overlay._w)
         self._draw()
+        # No background CC lookups during Tomita's widget activation.
+        # Existing cached labels still render; queries wait for user input.
 
     def hide(self):
         if self._destroyed:
@@ -368,7 +394,11 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         self.overlay.place_forget()
         self.pointer_slider = None
         self.pointer_switch = None
+        self._cancel_learn()
         self._cancel_pending_jobs()
+        self._midi_scan_generation += 1
+        self._midi_scan_running = False
+        self._midi_scan_allowed = False
         super().hide()
 
     def _queue_idle(self, callback, *args):
@@ -446,6 +476,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         """Release owned objects outside this Frame before Tomita reloads it."""
         if self._destroyed:
             return
+        self._cancel_learn()
         self._destroyed = True
         self._cancel_pending_jobs()
         self.pointer_slider = None
@@ -474,6 +505,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             logging.warning('KR-106: cannot enter native controls outside control mode')
             return
         self._cancel_nav_short()
+        self._cancel_learn()
         self.native_mode = True
         self._show_native_controls()
 
@@ -512,6 +544,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         this callback is invoked only when the entire view is unmapped.
         """
         if not self._destroyed and event.widget is self.zyngui_control.main_frame:
+            self._cancel_learn()
             self.native_mode = False
             self._cancel_pending_jobs()
 
@@ -541,8 +574,95 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             return
         if not (self.shown and self.zyngui_control.shown):
             return
+        # As in Calf Monosynth: the host leaves MIDI-learn mode as soon as
+        # the external controller sends a CC. Return LEARN to idle then.
+        if self.learn_target is not None:
+            try:
+                if not self.zyngui_control.get_midi_learn():
+                    self.learn_target = None
+                    self.learn_mode = 0
+                    self._paint_midi_buttons()
+                    # CC is acquired by Zynthian, not by the widget. Rescan
+                    # AFTER acquisition, outside paint/draw, to show CC nn.
+                    self._schedule_midi_scan(delay_ms=160)
+            except Exception:
+                logging.exception("KR-106: could not read MIDI learn state")
         if self.pointer_slider is None and self.pointer_switch is None:
             self._refresh_changed_controls()
+        self._refresh_midi_badges()
+        # No periodic background polling of MIDI bindings; first user input
+        # safely activates the CC display, then page changes refresh it.
+
+    def _on_user_input_midi_scan(self, force=False):
+        """Enable CC badge queries ONLY after an explicit hardware/touch input.
+
+        This prevents Zynthian from falling back to native controls while the
+        custom widget is still being opened, as observed with v0.6.9.
+        """
+        if self._destroyed or self.native_mode or not getattr(self, "shown", False):
+            return
+        self._midi_scan_allowed = True
+        if (force or (not self._midi_scan_running
+                      and time.monotonic() >= self._midi_next_scan_at)):
+            self._schedule_midi_scan(delay_ms=300)
+
+    def _schedule_midi_scan(self, delay_ms=550):
+        """Scan asynchronously after the panel is visible; never query in draw.
+
+        Tomita 0.6.8/0.6.9 could fail to open the widget while automatic
+        binding queries ran during activation. Do nothing until the first
+        manual touch/encoder/arrow action, then scan gradually.
+        """
+        if (self._destroyed or self.native_mode
+                or not self._midi_scan_allowed
+                or not getattr(self, 'shown', False)
+                or not self.visible_indices):
+            return
+        try:
+            if not self.overlay.winfo_ismapped():
+                return
+            if getattr(self.zyngui_control, 'current_widget', None) is not self:
+                return
+        except (AttributeError, tk.TclError):
+            return
+        self._midi_scan_generation += 1
+        generation = self._midi_scan_generation
+        ids = tuple(self.visible_indices)
+        self._midi_scan_running = True
+        self._midi_next_scan_at = time.monotonic() + 8.0
+        try:
+            self._queue_after(delay_ms, self._scan_one_midi_binding,
+                              generation, ids, 0)
+        except (tk.TclError, RuntimeError):
+            self._midi_scan_running = False
+            logging.exception("KR-106: CC scan unavailable; GUI remains active")
+
+    def _scan_one_midi_binding(self, generation, indices, offset):
+        if generation != self._midi_scan_generation:
+            return
+        if (self._destroyed or self.native_mode
+                or not getattr(self, 'shown', False)
+                or not getattr(self.zyngui_control, 'shown', False)):
+            self._midi_scan_running = False
+            return
+        if offset >= len(indices):
+            self._midi_scan_running = False
+            return
+        try:
+            idx = indices[offset]
+            if idx in self.visible_indices:
+                control = self.controls.get(idx)
+                if control is not None:
+                    result = self._binding(control)
+                    if result is not None:
+                        self._midi_bind_cache[idx] = result
+                        self._refresh_midi_badges()
+            self._queue_after(65, self._scan_one_midi_binding,
+                              generation, indices, offset + 1)
+        except Exception:
+            # Keep the widget visible even if a Tomita MIDI API differs.
+            self._midi_scan_running = False
+            logging.exception("KR-106: CC display failed (non-fatal)")
 
     def zynpot_cb(self, i, dval):
         if self.native_mode or not self.shown or i not in (0, 1, 2, 3):
@@ -553,7 +673,19 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         zctrl = self.controls.get(idx)
         if zctrl is None or not dval:
             return True
+        if self.remove_mode == 2:
+            return True  # Never change audio parameters behind the dialog.
+        self._on_user_input_midi_scan()
         try:
+            # While armed, turning an encoder SELECTS its parameter instead
+            # of changing the sound, as in the universal Zynthian widgets.
+            if self.learn_mode or self.remove_mode:
+                self._select(idx)
+                if self.learn_mode:
+                    self._start_learn(zctrl)
+                else:
+                    self._unlearn_control(zctrl)
+                return True
             if idx in CONTINUOUS:
                 zctrl.nudge(dval)
             elif idx in (26, 27, 28):
@@ -816,6 +948,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
                 position = 0
             step = -1 if direction in ("left", "up") else 1
             self._select_group(groups[(position + step) % len(groups)])
+        self._on_user_input_midi_scan(force=True)
 
     def cuia_arrow_left(self, params=None):
         return self._handle_hardware_arrow("left", params)
@@ -994,6 +1127,259 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
                 return kind, val, extra
         return None
 
+    def _midi_state_manager(self):
+        """Return the host manager used by the working Calf universal widget."""
+        ui = self.zyngui_control
+        gui = getattr(ui, "zyngui", None)
+        if gui is None:
+            gui = getattr(zynthian_gui_config, "zyngui", None)
+        return getattr(gui, "state_manager", None)
+
+    def _cancel_learn(self):
+        """Exit ONLY our currently selected MIDI-learn target, if still active."""
+        if self.learn_target is not None:
+            ui = self.zyngui_control
+            sm = self._midi_state_manager()
+            try:
+                current = getattr(sm, "get_midi_learn_zctrl", lambda: None)()
+                if current is self.learn_target:
+                    ui.exit_midi_learn()
+            except Exception:
+                logging.exception("KR-106 MIDI learn cancellation failed")
+        self.learn_mode = 0
+        self.learn_target = None
+        self.remove_mode = 0
+        if not self._destroyed and hasattr(self, "overlay"):
+            self._paint_midi_buttons()
+            self._refresh_midi_badges()
+
+    def _start_learn(self, zctrl):
+        """Mirror the tested Calf widget's CHAIN/GLOBAL activation sequence."""
+        if getattr(zctrl, "readonly", False):
+            return False
+        ui = self.zyngui_control
+        try:
+            if ui.get_current_processor() is not self.processor:
+                return False
+            sm = self._midi_state_manager()
+            # The order matters: cancel old learn, select exact zctrl, then
+            # enter host learn mode (not the widget's own fake MIDI capture).
+            ui.exit_midi_learn()
+            sm.enable_learn_cc(zctrl)
+            ui.enter_midi_learn(self.learn_mode, False)
+            self.learn_target = zctrl
+        except Exception:
+            logging.exception("KR-106 MIDI learn failed")
+            try:
+                ui.exit_midi_learn()
+            except Exception:
+                logging.exception("KR-106 MIDI learn recovery failed")
+            self.learn_mode = 0
+            self.learn_target = None
+            self._paint_midi_buttons()
+            self._refresh_midi_badges()
+            return False
+        self._paint_midi_buttons()
+        self._refresh_midi_badges()
+        return True
+
+    def _unlearn_control(self, zctrl):
+        """Clear only the selected KR-106 controller binding, never another plugin."""
+        try:
+            if self.zyngui_control.get_current_processor() is not self.processor:
+                return False
+            if getattr(self.processor.engine, "plugin_url", None) != PLUGIN_URI:
+                return False
+            self.zyngui_control.midi_unlearn(zctrl)
+        except Exception:
+            logging.exception("KR-106 single-parameter MIDI unlearn failed")
+            return False
+        for idx, control in self.controls.items():
+            if control is zctrl:
+                self._midi_bind_cache[idx] = ""
+        self.remove_mode = 0
+        self._paint_midi_buttons()
+        self._refresh_midi_badges()
+        self._schedule_midi_scan(delay_ms=220)
+        return True
+
+    def _unlearn_all_controls(self):
+        """Unlearn the CURRENT original KR-106 processor only.
+
+        We intentionally do NOT call chain-wide/global unlearn APIs. Other
+        instruments and effects in the same chain remain untouched.
+        """
+        ui = self.zyngui_control
+        if (self.processor is None
+                or getattr(self.processor.engine, "plugin_url", None) != PLUGIN_URI):
+            logging.error("KR-106 UNLEARN ALL refused: unexpected processor")
+            return False
+        try:
+            if ui.get_current_processor() is not self.processor:
+                logging.warning("KR-106 UNLEARN ALL refused: processor changed")
+                return False
+        except Exception:
+            logging.exception("KR-106 UNLEARN ALL cannot validate active processor")
+            return False
+        candidates = []
+        native = getattr(self.processor, "controllers_dict", None)
+        if hasattr(native, "values"):
+            candidates.extend(native.values())
+        candidates.extend(self.controls.values())
+        seen = set()
+        failures = 0
+        count = 0
+        for zctrl in candidates:
+            if id(zctrl) in seen or not callable(getattr(zctrl, "set_value", None)):
+                continue
+            seen.add(id(zctrl))
+            try:
+                ui.midi_unlearn(zctrl)
+                count += 1
+            except Exception:
+                failures += 1
+                logging.exception("KR-106 UNLEARN ALL failed on %s",
+                                  getattr(zctrl, "symbol", "unknown"))
+        self._midi_bind_cache.clear()
+        self._midi_scan_generation += 1
+        self._midi_scan_running = False
+        self._cancel_learn()
+        self._draw()  # Remove confirmation overlay and its hitboxes.
+        self._schedule_midi_scan(delay_ms=360)
+        if failures:
+            logging.error("KR-106 UNLEARN ALL: %d attempted, %d failed", count + failures, failures)
+        else:
+            logging.info("KR-106 UNLEARN ALL cleared processor CCs (%d controllers)", count)
+        return failures == 0
+
+    def _binding(self, zctrl):
+        """Read CHAIN/GLOBAL bindings using the proven Calf/Tomita API.
+
+        None means unsupported / temporarily unavailable; an empty string
+        means definitely not assigned. Only called in delayed single-item
+        background callbacks, never when the widget is being constructed.
+        """
+        cm = getattr(self.zyngui_control, "chain_manager", None)
+        getter = getattr(cm, "get_midi_binding_from_zctrl", None)
+        unpack = getattr(cm, "unpack_midi_bind_key", None)
+        if not callable(getter) or not callable(unpack):
+            return None
+        try:
+            bindings = getter(zctrl, filter_automate=False)
+        except Exception:
+            logging.exception("KR-106 MIDI CC read failed")
+            return None
+        if not bindings:
+            return ""
+        numbers = []
+        for entry in bindings:
+            try:
+                cc, _channel, _device, _chain = unpack(entry[0])
+                number = int(cc)
+                if 0 <= number <= 127 and number not in numbers:
+                    numbers.append(number)
+            except Exception:
+                logging.debug("KR-106: ignored unreadable MIDI CC entry", exc_info=True)
+        if not numbers:
+            return None
+        return "CC %d%s" % (numbers[0], "+" if len(numbers) > 1 else "")
+
+    def _paint_midi_buttons(self):
+        if not getattr(self, "_midi_button_items", None):
+            return
+        text_for = {
+            "learn": ("LEARN", "LEARN CHAIN", "LEARN GLOBAL")[self.learn_mode],
+            "unlearn": ("UNLEARN", "SELECT CC", "UNLEARN ALL")[self.remove_mode],
+        }
+        for action, (rect, label) in self._midi_button_items.items():
+            active = (self.learn_mode != 0 if action == "learn"
+                      else self.remove_mode != 0)
+            self.overlay.itemconfigure(rect,
+                fill="#626269" if active else "#414148",
+                outline="#d9d9dc" if active else "#787880")
+            self.overlay.itemconfigure(label,
+                text=text_for[action], fill="#ffffff" if active else C["text"])
+
+    def _arm_midi_action(self, action):
+        """LEARN: CHAIN > GLOBAL > cancel; UNLEARN: SELECT CC > ALL > cancel."""
+        if action not in ("learn", "unlearn"):
+            return
+        self._cancel_nav_short()
+        previous_all = self.remove_mode == 2
+        if action == "learn":
+            next_mode = 0 if self.learn_target is not None else (self.learn_mode + 1) % 3
+            self._cancel_learn()
+            self.learn_mode = next_mode
+        else:
+            next_remove = (self.remove_mode + 1) % 3
+            self._cancel_learn()
+            self.remove_mode = next_remove
+        if previous_all or self.remove_mode == 2:
+            self._draw()  # Confirmation only changes on explicit action.
+        else:
+            self._paint_midi_buttons()
+            self._refresh_midi_badges()
+
+    def _badge_geometry(self, idx):
+        spec = self.control_specs.get(idx)
+        if spec is None:
+            return None
+        kind, args = spec
+        if kind == "slider":
+            x, w, top, bottom, value_y = args
+            return (x + w / 2, 119, "center")
+        x, y, w, h = args
+        # Small green note below the name of a switch, in its own zone.
+        return (x + w / 2, y + min(27, max(17, h * 0.30)), "center")
+
+    def _refresh_midi_badges(self):
+        """Paint persistent green CC labels or a temporary LEARN? badge.
+
+        The renderer NEVER performs a live host binding lookup. The cache is
+        refreshed after the GUI is visible, one parameter per delayed callback.
+        """
+        if not self._midi_badge_items:
+            return
+        target = self.learn_target if self.learn_mode else None
+        for idx, item in self._midi_badge_items.items():
+            label = ("LEARN?" if target is not None and self.controls.get(idx) is target
+                     else self._midi_bind_cache.get(idx, ""))
+            if self._midi_badge_cache.get(idx) != label:
+                try:
+                    self.overlay.itemconfigure(item, text=label)
+                    self._midi_badge_cache[idx] = label
+                except tk.TclError:
+                    logging.debug("KR-106: MIDI badge was redrawn", exc_info=True)
+
+    def _draw_midi_badges(self):
+        self._midi_badge_items = {}
+        self._midi_badge_cache = {}
+        for idx in self.visible_indices:
+            if idx not in self.controls:
+                continue
+            position = self._badge_geometry(idx)
+            if position is None:
+                continue
+            x, y, anchor = position
+            # Readable green annotation adjacent to the chosen parameter.
+            text_id = self._text(x, y, "", "#91d7aa", 8, "bold", anchor)
+            self._midi_badge_items[idx] = text_id
+        self._refresh_midi_badges()
+
+    def _draw_unlearn_all_confirmation(self):
+        """An explicit on-widget confirmation protects all other mappings."""
+        self._rect(145, 137, 655, 293, "#2c2c32", "#e2e2e6", width=2)
+        self._text(400, 164, "UNLEARN ALL — KR-106", "text", 15, "bold")
+        self._text(400, 194,
+                   "Remove every MIDI CC assignment from this KR-106 only?",
+                   "text", 10)
+        self._rect(190, 218, 384, 274, "#48484e", "#b0b0b7")
+        self._text(287, 245, "CANCEL", "text", 12, "bold")
+        self._hitbox(190, 218, 384, 274, "midi_cancel_all", None)
+        self._rect(414, 218, 609, 274, "#7d4145", "#e2a2a3")
+        self._text(511, 245, "CONFIRM", "text", 12, "bold")
+        self._hitbox(414, 218, 609, 274, "midi_confirm_all", None)
+
     def _on_press(self, event):
         sx = max(1, self.overlay.winfo_width()) / 800.0
         sy = max(1, self.overlay.winfo_height()) / 420.0
@@ -1004,6 +1390,34 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         if not hit:
             return
         kind, val, extra = hit
+        self._on_user_input_midi_scan()
+        if self.remove_mode == 2:
+            if kind == "midi_confirm_all":
+                self._unlearn_all_controls()
+            elif kind in ("midi_cancel_all", "midi_action"):
+                self._cancel_learn()
+                self._draw()
+            return  # All other controls are locked behind the confirmation.
+        # Universal UI gesture: select CHAIN/GLOBAL or SELECT CC, then tap
+        # the exact control. The touch never modifies its audio value.
+        if kind == "midi_action":
+            self._arm_midi_action(val)
+            return
+        if self.learn_mode or self.remove_mode:
+            if kind in ("slider", "switch"):
+                self._select(val)
+                zctrl = self.controls.get(val)
+                if zctrl is not None:
+                    if self.learn_mode:
+                        self._start_learn(zctrl)
+                    elif self.remove_mode == 1:
+                        self._unlearn_control(zctrl)
+                return
+            if kind == "page":
+                self._set_page(val)  # Keep the selected learn mode across pages.
+            elif kind == "native":
+                self._enter_native_controls()  # Also cancels host MIDI Learn.
+            return
         # Touch selection takes priority over a pending physical double tap.
         self._cancel_nav_short()
         if kind in ("slider", "switch"):
@@ -1078,12 +1492,10 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
                                         anchor=anchor)
 
     def _header_font_size(self, label, requested, available_width, available_height):
-        """Fit the two large titles using actual Tk font metrics, not scale().
+        """Fit KR-106's title using actual Tk metrics, not canvas.scale().
 
-        Canvas.scale() changes text positions but DOES NOT change font sizes.
-        Touch Navigation can narrow the usable canvas on Zynthian Tomita.
-        This method is used only for ULTRAMASTER and KR-106; the GUI release
-        label deliberately retains its approved nine-point font.
+        Canvas.scale() moves text but does not scale fonts. Keep the title
+        readable beside the full LEARN / UNLEARN buttons on a 5-inch screen.
         """
         for point_size in range(requested, 4, -1):
             font = tkfont.Font(root=self.overlay, family="DejaVu Sans",
@@ -1094,44 +1506,15 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         return 5
 
     def _draw_responsive_header(self, width, height):
-        """Draw text AFTER geometry scaling so font widths are pixel-accurate.
-
-        ULTRAMASTER and KR-106 shrink independently only when their allotted
-        space would cause an overlap. Keep the GUI release at 9 pt, right-aligned
-        immediately to the left of the existing Z button.
-        """
+        """Single KR-106 title; the freed room holds LEARN / UNLEARN / Z."""
         sx, sy = width / 800.0, height / 420.0
-        y = 28 * sy
-        first_x = 11 * sx
-        second_x = 177 * sx
-        # Physical pixel padding is intentional: it works at any x scale.
-        z_button_left = 433 * sx
-        gui_right = z_button_left - 7
-        gui_label = f"GUI {WIDGET_VERSION}"
-        gui_font = ("DejaVu Sans", 9, "normal")
-        gui_metrics = tkfont.Font(root=self.overlay, family="DejaVu Sans",
-                                  size=9, weight="normal")
-        gui_left = gui_right - gui_metrics.measure(gui_label)
-        gap = 3  # Match the original full-width typography until overlap is imminent
-        # Avoid shrinking either large title unnecessarily on the usual
-        # 800x420 screen, but guarantee separate columns on narrower layouts.
-        max_lineheight = max(8, min(38 * sy, 38))
-        brand_size = self._header_font_size(
-            "ULTRAMASTER", 14, second_x - gap - first_x, max_lineheight)
-        model_size = self._header_font_size(
-            "KR-106", 19, gui_left - gap - second_x, max_lineheight)
-        self.overlay.create_text(first_x, y, text="ULTRAMASTER",
-                                 fill=C["text"], anchor="w",
-                                 font=("DejaVu Sans", brand_size, "bold"),
-                                 tags=("kr106-header", "kr106-brand"))
-        self.overlay.create_text(second_x, y, text="KR-106",
+        available = max(40, (168 - 13) * sx)
+        size = self._header_font_size("KR-106", 23, available,
+                                      max(8, min(38 * sy, 38)))
+        self.overlay.create_text(13 * sx, 28 * sy, text="KR-106",
                                  fill=C["orange"], anchor="w",
-                                 font=("DejaVu Sans", model_size, "bold"),
+                                 font=("DejaVu Sans", size, "bold"),
                                  tags=("kr106-header", "kr106-model"))
-        self.overlay.create_text(gui_right, y, text=gui_label,
-                                 fill=C["muted"], anchor="e",
-                                 font=gui_font,
-                                 tags=("kr106-header", "kr106-version"))
 
     def _rect(self, x0, y0, x1, y1, fill="panel", outline="", width=1):
         return self.overlay.create_rectangle(x0, y0, x1, y1, fill=C.get(fill, fill),
@@ -1637,6 +2020,9 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         if label in special:
             special[label](x0,width)
             return
+        if label == "PLAY" and self.page == 3:
+            # Version at the very bottom of SET / PLAY, above footer band.
+            self._text((x0+x1)/2,391,f"GUI {WIDGET_VERSION}","muted",9)
         sliders=[idx for idx in indices if idx in CONTINUOUS]
         switches=[idx for idx in indices if idx not in CONTINUOUS]
         if sliders:
@@ -1689,13 +2075,25 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         self.highlight_items={}
         self.dynamic_items={}
         self.value_cache={}
+        self._midi_badge_items={}
+        self._midi_badge_cache={}
         self._record_hits=True
         self.visible_indices=self._page_items()
         self._rect(0,0,800,420,"background")
         self._rect(0,0,800,3,"red")
         # Header text is created after canvas.scale() below: Tk does not
         # scale font sizes when coordinates are scaled.
-        # Z opens active native controllers for MIDI Learn (never select mode).
+        # Two light-gray touch actions: LEARN and UNLEARN left of Z.
+        self._midi_button_items = {}
+        for action, caption, x0, x1 in (
+            ("learn", "LEARN", 171, 300),
+            ("unlearn", "UNLEARN", 306, 428),
+        ):
+            rect = self._rect(x0,13,x1,44,"#414148","#787880")
+            label = self._text((x0+x1)/2,28,caption,"text",10,"bold")
+            self._midi_button_items[action] = (rect, label)
+            self._hitbox(x0,13,x1,44,"midi_action",action)
+        self._paint_midi_buttons()
         self._rect(433,13,463,44,"panel_alt","panel_border")
         self._text(448,28,"Z","text",13,"bold")
         self._hitbox(433,13,463,44,"native",None)
@@ -1739,6 +2137,16 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         for idx in self.visible_indices:
             self.value_cache[idx]=self._value(idx)
         self._paint_group_selection()
+        # Badge decorations are optional. Never let a badge-related error
+        # stop Tomita from displaying the otherwise working KR-106 panel.
+        try:
+            self._draw_midi_badges()
+        except Exception:
+            logging.exception("KR-106: MIDI badge setup failed; rendering without badges")
+            self._midi_badge_items = {}
+            self._midi_badge_cache = {}
+        if self.remove_mode == 2:
+            self._draw_unlearn_all_confirmation()
         canvas.scale("all",0,0,sx,sy)
         self._draw_responsive_header(w, h)
 
