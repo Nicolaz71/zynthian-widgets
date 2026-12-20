@@ -18,12 +18,6 @@ from zyngui import zynthian_widget_base, zynthian_gui_config
 MULTI_INSTANCE = True
 PLUGIN_URI = "https://kayrock.org/kr106"
 WIDGET_VERSION = "0.6.9.1"
-# ZYNPRESS is fixed. Keep the v0.6.1 tested double/hold event path.
-FIXED_NAV_MODE = "ZYNPRESS"
-ZYNPRESS_TAP_MS = 360
-ZYNBOLD_REARM_GAP_S = 0.90
-ZYNBOLD_BOUNCE_S = 0.18
-NAV_CUIA_BOUNCE_S = 0.075
 TOUCH_SWITCH_DRAG_PX = 15.0
 TOUCH_SWITCH_SLOP_PX = 7.0
 
@@ -315,11 +309,6 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         # return button is placed over Zynthian's own controls.
         self.native_mode = False
         self._native_pending = False
-        self.nav_mode = FIXED_NAV_MODE
-        self._nav_pending_short = None  # (direction, token, monotonic_time, page, group, selection, moved_group)
-        self._bold_last_seen = {}  # physical arrow direction -> last bold event timestamp
-        self._nav_last_short_cuia = {}  # arrow direction -> last raw CUIA time
-        self._physical_press_snapshots = {}  # switch id -> (direction, P_mapped, page, selection)
         # Leaving the *whole control view* (not changing a controller page)
         # resets native mode. Re-entering the view shows our custom panel.
         self._unmap_binding = parent.main_frame.bind(
@@ -344,9 +333,6 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         super().set_processor(processor)
         if not same_processor:
             self._cancel_learn()
-            self._cancel_nav_short()
-            self._bold_last_seen.clear()
-            self._physical_press_snapshots.clear()
             self.native_mode = False
             self._native_pending = False
         self.controls = resolve_controls(processor)
@@ -445,24 +431,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             self._pending_jobs[token] = after_id
         return token
 
-    def _cancel_nav_short(self):
-        pending = self._nav_pending_short
-        self._nav_pending_short = None
-        if pending is None:
-            return
-        token = pending[1]
-        after_id = self._pending_jobs.pop(token, None)
-        if after_id is not None:
-            try:
-                self.after_cancel(after_id)
-            except tk.TclError:
-                pass
-
     def _cancel_pending_jobs(self):
-        self._nav_pending_short = None
-        self._bold_last_seen.clear()
-        self._nav_last_short_cuia.clear()
-        self._physical_press_snapshots.clear()
         for after_id in list(self._pending_jobs.values()):
             if after_id is not None:
                 try:
@@ -504,7 +473,6 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         if getattr(ctrl_ui, 'mode', 'control') != 'control':
             logging.warning('KR-106: cannot enter native controls outside control mode')
             return
-        self._cancel_nav_short()
         self._cancel_learn()
         self.native_mode = True
         self._show_native_controls()
@@ -702,136 +670,6 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             logging.exception("KR-106 GUI encoder change failed: %s", idx)
         return True
 
-    # The v0.5.10 double-tap CUIA path is left intact. Most importantly,
-    # never consume physical P (push): some hardware profiles dispatch their
-    # ARROW CUIA on P. Swallowing P caused the v0.5.9 regression.
-    @staticmethod
-    def _arrow_from_ui_action(action):
-        if not isinstance(action, str):
-            return None
-        words = action.strip().upper().split()
-        if not words:
-            return None
-        if words[0] == "CUIA" and len(words) > 1:
-            words = words[1:]
-        return {"ARROW_UP": "up", "ARROW_DOWN": "down"}.get(
-            words[0].removeprefix("CUIA_"))
-
-    @classmethod
-    def _physical_arrow_info(cls, swi):
-        """Get (direction, P_arrow, S_arrow) for a custom physical switch.
-
-        A configured P/S/B mapping may identify the button, but conflicting
-        arrow directions never get intercepted. Do not hijack standard keys.
-        """
-        try:
-            index = int(swi) - 4
-            cfg = zynthian_gui_config.custom_switch_ui_actions
-            if index < 0 or index >= len(cfg):
-                return None
-            mapping = cfg[index]
-            if not isinstance(mapping, dict):
-                return None
-            p = cls._arrow_from_ui_action(mapping.get("P"))
-            short = cls._arrow_from_ui_action(mapping.get("S"))
-            bold = cls._arrow_from_ui_action(mapping.get("B"))
-            directions = set((p, short, bold)) - {None}
-            if len(directions) != 1:
-                return None
-            return (directions.pop(), bool(p), bool(short))
-        except (ValueError, TypeError, IndexError, AttributeError):
-            return None
-
-    def _nav_trace(self, what, detail=""):
-        """Bounded text trace for hardware tests; no audio or parameter data."""
-        if self.nav_mode != FIXED_NAV_MODE:
-            return
-        try:
-            path = Path("/tmp/kr106-nav-v0510.log")
-            if path.exists() and path.stat().st_size > 128 * 1024:
-                path.write_text("", encoding="utf-8")
-            with path.open("a", encoding="utf-8") as stream:
-                stream.write(f"{time.monotonic():.3f} mode={self.nav_mode} "
-                             f"{what} {detail} page={self.page} "
-                             f"group={self.active_group[:1]}\n")
-        except OSError:
-            pass
-
-    def _finish_physical_hold(self, direction, press, snapshot, press_mode):
-        """Undo the first P arrow (if any), then run only the held action.
-
-        If a hardware profile maps ARROW_UP/DOWN to key-down P, a hold already
-        made a *provisional* group step or double-tap. Restoring the snapshot
-        avoids an accidental group/page move when that press is classified B/L.
-        """
-        if not self._custom_nav_visible() or self.nav_mode != press_mode:
-            return
-        if snapshot is not None and snapshot[1]:
-            _, _, saved_page, saved_selection = snapshot
-            if self.page != saved_page:
-                self._set_page(saved_page)
-            if saved_selection in GROUP_BY_PARAM:
-                self._select(saved_selection)
-        self._cancel_nav_short()
-        if press == "B":
-            # A physical hold advances exactly one page, even if its P edge
-            # provisionally selected another group. The raw B CUIA is blocked.
-            self._apply_hardware_arrow(direction, "page")
-
-    def switch(self, swi, t="S"):
-        """Handle terminal physical events without breaking P-based CUIAs.
-
-        P: record pre-navigation state and *always* let the host dispatch it.
-        S: if P sent an arrow, avoid a duplicate; otherwise one short step.
-        B: preserve the original physical-event handling of v0.5.10.
-        L: P movement is rolled back on B/L, as in v0.5.10.
-        """
-        if not self._custom_nav_visible():
-            return False
-        info = self._physical_arrow_info(swi)
-        if info is None:
-            return False
-        direction, p_mapped, s_mapped = info
-        press = str(t).strip().upper()
-        swi = int(swi)
-        if press == "P":
-            self._physical_press_snapshots[swi] = (
-                direction, p_mapped, self.page, self.selection)
-            # A new, distinct physical press cannot be a repeat of an old B.
-            self._bold_last_seen.pop(direction, None)
-            self._nav_trace("switch", f"i={swi} t=P p_arrow={p_mapped} PASS")
-            return False  # CRITICAL: preserve v0.5.8 CUIA on P.
-        if press == "S":
-            snapshot = self._physical_press_snapshots.pop(swi, None)
-            if snapshot is not None and snapshot[1]:
-                self._nav_trace("switch", f"i={swi} t=S P_already_sent PASSIVE")
-                return True  # P CUIA already caused the short group step.
-            if not s_mapped:
-                self._nav_trace("switch", f"i={swi} t=S NO_S_MAPPING PASS")
-                return False
-            self._bold_last_seen.pop(direction, None)
-            self._nav_trace("switch", f"i={swi} t=S HANDLE")
-            try:
-                self._queue_idle(self._zynpress_arrow_on_tk, direction)
-            except Exception:
-                logging.exception("KR-106 UI: physical short failed: %s", swi)
-                return False
-            return True
-        if press in ("B", "L"):
-            snapshot = self._physical_press_snapshots.pop(swi, None)
-            self._bold_last_seen[direction] = time.monotonic()
-            self._nav_trace("switch", f"i={swi} t={press} undo_P={bool(snapshot and snapshot[1])} HANDLE")
-            try:
-                self._queue_idle(self._finish_physical_hold, direction, press, snapshot, self.nav_mode)
-            except Exception:
-                logging.exception("KR-106 UI: physical hold failed: %s", swi)
-                return False
-            return True  # Block the host's B/L ARROW CUIA in both modes.
-        if press in ("R", "U", "RELEASE", "UP"):
-            self._physical_press_snapshots.pop(swi, None)
-            return False
-        return False
-
     # Tomita routes hardware arrow CUIAs through the widget where supported.
     # This code never modifies the Zynthian core or KR-106 LV2 plugin.
     def _custom_nav_visible(self):
@@ -841,137 +679,43 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
                 and getattr(ctrl, "mode", None) == "control"
                 and getattr(ctrl, "current_widget", None) is self)
 
-    @staticmethod
-    def _press_kind(params):
-        """Recognize bold/long press hints when provided by the host.
+    # UP/DOWN navigation: a short push moves through the encoder groups (subsections) and carries on into the
+    # next/previous page after the last/first group; a bold push moves to the next/previous page (section).
+    # Listing the CUIAs here makes zynthian call them on release with the parameter "S" or "B" (no push
+    # action, no auto-repeat). LEFT/RIGHT are left to zynthian (chain navigation).
+    @property
+    def short_bold_cuias(self):
+        # Only with the custom panel: the native controller pages keep the default push and auto-repeat
+        return ("arrow_up", "arrow_down") if self._custom_nav_visible() else ()
 
-        The standard CUIA callback may not supply press duration. Do not
-        mistakenly interpret numeric OSC deltas as hold times.
-        """
-        if isinstance(params, dict):
-            signal = (params.get("press") or params.get("press_type") or
-                      params.get("type") or params.get("action"))
-        elif isinstance(params, (tuple, list)):
-            signal = next((v for v in params if isinstance(v, str)), None)
-        else:
-            signal = params
-        return ("bold" if isinstance(signal, str) and
-                signal.strip().lower() in ("b", "bold", "long", "hold", "held")
-                else "short")
-
-    def _finish_zynpress_short(self, direction, timestamp):
-        """Expire the double-tap window; the single group move already happened."""
-        pending = self._nav_pending_short
-        if pending is not None and pending[0] == direction and pending[2] == timestamp:
-            self._nav_pending_short = None
-
-    def _zynpress_arrow_on_tk(self, direction):
-        """Immediate single move; matching second tap rolls it back and changes page.
-
-        No 360-ms delay for a single short press. Undo the first group's
-        selection ONLY if it is still the same page and group we changed.
-        Other-direction taps are independent, immediately moving their group.
-        """
-        if not self._custom_nav_visible():
-            self._cancel_nav_short()
-            return
-        now = time.monotonic()
-        pending = self._nav_pending_short
-        if pending is not None:
-            old_direction, _, when, old_page, old_group, old_selection, moved_group = pending
-            matched = (old_direction == direction and
-                       (now - when) * 1000 <= ZYNPRESS_TAP_MS and
-                       self.page == old_page and self.active_group == moved_group)
-            self._cancel_nav_short()
-            if matched:
-                # The first tap was already visible. Restore the original
-                # group/selection before navigating to the adjacent page.
-                # This does not send any parameter change to the synthesizer.
-                self.selection = old_selection
-                self.active_group = old_group
-                self._apply_hardware_arrow(direction, "page")
-                return
-        old_page, old_group, old_selection = self.page, self.active_group, self.selection
-        self._apply_hardware_arrow(direction, "group")
-        moved_group = self.active_group
-        token = self._queue_after(ZYNPRESS_TAP_MS,
-                                  self._finish_zynpress_short, direction, now)
-        self._nav_pending_short = (direction, token, now, old_page,
-                                   old_group, old_selection, moved_group)
-
-    def _handle_hardware_arrow(self, direction, params=None, press=None):
+    def _arrow(self, step, params):
         if not self._custom_nav_visible():
             # Native Zynthian control pages and MIDI Learn stay untouched.
             return False
-        kind = press or self._press_kind(params)
-        self._nav_trace("CUIA", f"arrow={direction} kind={kind} params={params!r}")
-
-        if direction in ("up", "down"):
-            # In EVERY navigation mode, one short press changes a GROUP within
-            # the current page; only a second *distinct* short tap or a real
-            # B press changes the page. A duplicate key-edge CUIA is ignored.
-            now = time.monotonic()
-            if kind == "bold":
-                previous = self._bold_last_seen.get(direction, -1e9)
-                self._bold_last_seen[direction] = now
-                if now - previous >= ZYNBOLD_REARM_GAP_S:
-                    self._queue_idle(self._cancel_nav_short)
-                    self._queue_idle(self._apply_hardware_arrow, direction, "page")
-                return True
-            if now - self._bold_last_seen.get(direction, -1e9) < ZYNBOLD_BOUNCE_S:
-                return True
-            previous = self._nav_last_short_cuia.get(direction, -1e9)
-            if now - previous < NAV_CUIA_BOUNCE_S:
-                return True
-            self._nav_last_short_cuia[direction] = now
-            self._queue_idle(self._zynpress_arrow_on_tk, direction)
-            return True
-
-        # In fixed ZYNPRESS, Left/Right belong to Zynthian chain navigation.
-        return False
-
-    def _apply_hardware_arrow(self, direction, action=None):
-        if not self._custom_nav_visible():
-            return
-        if action is None:
-            action = "page" if direction in ("up", "down") else "group"
-        if action == "page":
-            step = -1 if direction in ("up", "left") else 1
+        if params and str(params[0]).upper() == "B":
             self._set_page((self.page + step) % len(PAGES))
-        elif action == "group":
+        else:
             groups = PAGE_ENCODER_GROUPS[self.page]
-            if not groups:
-                return
             try:
                 position = groups.index(self.active_group)
             except ValueError:
                 position = 0
-            step = -1 if direction in ("left", "up") else 1
-            self._select_group(groups[(position + step) % len(groups)])
+            position += step
+            if 0 <= position < len(groups):
+                self._select_group(groups[position])
+            elif 0 <= self.page + step < len(PAGES):
+                # Past the last/first group: the first/last group of the next/previous page (no wrap)
+                self._set_page(self.page + step)
+                if step < 0:
+                    self._select_group(PAGE_ENCODER_GROUPS[self.page][-1])
         self._on_user_input_midi_scan(force=True)
-
-    def cuia_arrow_left(self, params=None):
-        return self._handle_hardware_arrow("left", params)
-
-    def cuia_arrow_right(self, params=None):
-        return self._handle_hardware_arrow("right", params)
+        return True
 
     def cuia_arrow_up(self, params=None):
-        return self._handle_hardware_arrow("up", params)
+        return self._arrow(-1, params)
 
     def cuia_arrow_down(self, params=None):
-        return self._handle_hardware_arrow("down", params)
-
-    # Optional host-specific bold events. These do not register hardware
-    # mappings; they are used only if Tomita dispatches these named actions.
-    def cuia_arrow_up_bold(self, params=None):
-        return self._handle_hardware_arrow("up", params, press="bold")
-
-    def cuia_arrow_down_bold(self, params=None):
-        return self._handle_hardware_arrow("down", params, press="bold")
-
-    cuia_arrow_prev = cuia_arrow_left
-    cuia_arrow_next = cuia_arrow_right
+        return self._arrow(1, params)
 
     def _on_resize(self, event):
         if self._destroyed:
@@ -1304,7 +1048,6 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         """LEARN: CHAIN > GLOBAL > cancel; UNLEARN: SELECT CC > ALL > cancel."""
         if action not in ("learn", "unlearn"):
             return
-        self._cancel_nav_short()
         previous_all = self.remove_mode == 2
         if action == "learn":
             next_mode = 0 if self.learn_target is not None else (self.learn_mode + 1) % 3
@@ -1418,8 +1161,6 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
             elif kind == "native":
                 self._enter_native_controls()  # Also cancels host MIDI Learn.
             return
-        # Touch selection takes priority over a pending physical double tap.
-        self._cancel_nav_short()
         if kind in ("slider", "switch"):
             # As before: first touch only selects the complete encoder group.
             if GROUP_BY_PARAM[val] != self.active_group:
