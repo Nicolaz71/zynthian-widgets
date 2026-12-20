@@ -39,8 +39,10 @@ Non installa il DSP e non modifica preset, snapshot, pagine native o `dsp.ttl`.
 
 ## Funzioni conservate
 
-- ZYNPRESS fisso: tap singolo tra gruppi della pagina; doppio tap/Bold press
-  tra pagine. NAV MODE non appare.
+- Su/Giu': pressione breve tra i gruppi, passando alla pagina successiva/precedente
+  dopo l'ultimo/primo gruppo (senza ricominciare); pressione Bold tra le pagine
+  (la navigazione short/bold standard di Zynthian, senza doppio tap).
+  NAV MODE non appare.
 - OSC MODEL (p55) nascosto; parametro del DSP non modificato.
 - OVERSAMP solo 2x e 4x (p46 valori 2 e 4), nessuna patch LV2.
 - ARP QUANTIZE e arpeggiatore originale, senza RND sperimentale.
