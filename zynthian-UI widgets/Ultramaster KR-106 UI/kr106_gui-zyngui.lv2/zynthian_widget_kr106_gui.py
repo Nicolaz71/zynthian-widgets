@@ -324,9 +324,11 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
         # resets native mode. Re-entering the view shows our custom panel.
         self._unmap_binding = parent.main_frame.bind(
             "<Unmap>", self._on_control_view_unmap, add="+")
-        # Tomita's normal widget slot is beside the four native controllers.
-        # Preserve the approved full-width KR-106 panel with an overlay on
-        # the SAME main_frame. destroy() explicitly owns this sibling canvas.
+        # The panel is drawn on a canvas that is a sibling of this frame (so
+        # destroy() owns it) but is placed over this frame's own slot of the
+        # control view. The slot is the usual widget area beside the four
+        # controllers, or the whole screen when "Fullscreen widget" is on in
+        # the processor options (the control view hides the controllers).
         self.overlay = tk.Canvas(parent.main_frame, bg=C["background"],
                                  bd=0, relief="flat", highlightthickness=0,
                                  takefocus=0)
@@ -381,7 +383,7 @@ class zynthian_widget_kr106_gui(zynthian_widget_base.zynthian_widget_base):
                 self._native_pending = True
                 self._queue_idle(self._restore_native_after_page_change)
             return
-        self.overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.overlay.place(in_=self, relx=0, rely=0, relwidth=1, relheight=1)
         # Canvas.lift() means raise an item, not the canvas window.
         self.overlay.tk.call("raise", self.overlay._w)
         self._draw()
